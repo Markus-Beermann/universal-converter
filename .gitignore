@@ -1,0 +1,16 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.log
+*.pid
+
+Universal Converter Export/
+Universal Converter Logs/
+
+venv/
+.venv/
+env/
+.env
+
+dist/
+build/

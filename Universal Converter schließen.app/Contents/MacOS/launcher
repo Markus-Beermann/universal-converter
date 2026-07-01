@@ -1,0 +1,33 @@
+#!/bin/zsh
+
+SELF="${0:A}"
+MACOS_DIR="${SELF:h}"
+APP_BUNDLE="${MACOS_DIR:h:h}"
+PROJECT_DIR="${APP_BUNDLE:h}"
+STATE_DIR="$HOME/Library/Application Support/Universal Converter"
+PID_FILE="$STATE_DIR/server.pid"
+
+stopped=0
+
+if [[ -f "$PID_FILE" ]]; then
+  pid="$(cat "$PID_FILE" 2>/dev/null)"
+  if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+    kill "$pid" >/dev/null 2>&1 || true
+    stopped=1
+  fi
+  rm -f "$PID_FILE"
+fi
+
+port_pids="$(/usr/sbin/lsof -tiTCP:5050 -sTCP:LISTEN 2>/dev/null || true)"
+if [[ -n "$port_pids" ]]; then
+  for pid in ${(f)port_pids}; do
+    kill "$pid" >/dev/null 2>&1 || true
+    stopped=1
+  done
+fi
+
+if [[ "$stopped" == "1" ]]; then
+  /usr/bin/osascript -e 'display notification "Universal Converter wurde beendet." with title "Universal Converter"'
+else
+  /usr/bin/osascript -e 'display notification "Universal Converter lief nicht." with title "Universal Converter"'
+fi

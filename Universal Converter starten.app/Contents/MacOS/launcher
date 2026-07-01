@@ -1,0 +1,56 @@
+#!/bin/zsh
+set -e
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+SELF="${0:A}"
+MACOS_DIR="${SELF:h}"
+APP_BUNDLE="${MACOS_DIR:h:h}"
+PROJECT_DIR="${APP_BUNDLE:h}"
+APP_DIR="$PROJECT_DIR/Universal Converter"
+LOG_DIR="$HOME/Library/Logs/Universal Converter"
+STATE_DIR="$HOME/Library/Application Support/Universal Converter"
+LOG_FILE="$LOG_DIR/server.log"
+PID_FILE="$STATE_DIR/server.pid"
+URL="http://127.0.0.1:5050"
+
+if /usr/sbin/lsof -nP -iTCP:5050 -sTCP:LISTEN >/dev/null 2>&1; then
+  /usr/bin/open "$URL"
+  exit 0
+fi
+
+PYTHON="/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"
+if [[ ! -x "$PYTHON" ]]; then
+  PYTHON="$(command -v python3)"
+fi
+if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
+  /usr/bin/osascript -e 'display alert "Universal Converter konnte nicht starten" message "python3 wurde nicht gefunden."'
+  exit 1
+fi
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  /usr/bin/osascript -e 'display alert "Universal Converter konnte nicht starten" message "ffmpeg wurde nicht gefunden. Videos koennen so nicht umgewandelt werden."'
+  exit 1
+fi
+
+if [[ ! -d "$APP_DIR" ]]; then
+  /usr/bin/osascript -e 'display alert "Universal Converter konnte nicht starten" message "Der Ordner Universal Converter wurde nicht gefunden."'
+  exit 1
+fi
+
+mkdir -p "$LOG_DIR" "$STATE_DIR"
+cd "$APP_DIR"
+/usr/bin/arch -arm64 "$PYTHON" app.py >> "$LOG_FILE" 2>&1 &
+SERVER_PID=$!
+echo "$SERVER_PID" > "$PID_FILE"
+
+for _ in {1..30}; do
+  if /usr/bin/curl -fsS "$URL" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+/usr/bin/open "$URL"
+wait "$SERVER_PID" || true
+rm -f "$PID_FILE"
