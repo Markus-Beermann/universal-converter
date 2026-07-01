@@ -1,4 +1,4 @@
-import os, subprocess, tempfile, uuid, math, zipfile, threading
+import os, subprocess, tempfile, uuid, math, zipfile, threading, time, json
 from pathlib import Path
 from flask import Flask, request, send_file, jsonify, render_template_string
 
@@ -17,6 +17,10 @@ PROJECT_DIR = APP_DIR.parent
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "universal_converter_uploads"
 OUTPUT_DIR = Path(tempfile.gettempdir()) / "universal_converter_outputs"
 CLOUD_OUTPUT_DIR = Path(os.environ.get("UNIVERSAL_CONVERTER_OUTPUT_DIR", PROJECT_DIR / "Universal Converter Export"))
+CURATING_REPORT_DIR = Path(os.environ.get(
+    "CURATING_CLEANER_REPORT_DIR",
+    Path.home() / "Documents" / "Persönliche Assistenten" / "reports",
+)).expanduser()
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 CLOUD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -24,6 +28,48 @@ CLOUD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 VIDEO_FORMATS = {"mp4","mov","avi","mkv","webm","flv","wmv","m4v","3gp","ts","ogv"}
 AUDIO_FORMATS = {"mp3","wav","aac","flac","ogg","m4a","wma","opus","aiff","amr"}
 IMAGE_FORMATS = {"jpg","jpeg","png","webp","heic","heif","bmp","tiff","gif","ico","avif"}
+
+VIDEO_PRESETS = {
+    "optimal": {
+        "label": "Optimal",
+        "slug": "optimal",
+        "max_width": 1920,
+        "max_height": 1080,
+        "crf": "23",
+        "audio_bitrate": "160k",
+        "ffmpeg_preset": "medium",
+    },
+    "medium": {
+        "label": "Mittel",
+        "slug": "mittel",
+        "max_width": 1920,
+        "max_height": 1080,
+        "crf": "26",
+        "audio_bitrate": "128k",
+        "ffmpeg_preset": "medium",
+    },
+    "max": {
+        "label": "Max",
+        "slug": "max",
+        "max_width": 1280,
+        "max_height": 720,
+        "crf": "30",
+        "audio_bitrate": "96k",
+        "ffmpeg_preset": "slow",
+    },
+}
+PRESET_ALIASES = {
+    "": "medium",
+    "fullhd": "medium",
+    "full-hd": "medium",
+    "full_hd": "medium",
+    "mittel": "medium",
+    "medium": "medium",
+    "optimal": "optimal",
+    "optimum": "optimal",
+    "max": "max",
+    "maximum": "max",
+}
 
 VIDEO_CODEC_MAP = {
     "mp4":  ["-c:v","libx264","-crf","23","-preset","fast","-c:a","aac","-b:a","128k"],
@@ -114,6 +160,23 @@ def send_outputs(outputs, zip_name):
             zf.write(out_path, arcname=arcname)
     return send_file(zip_path, as_attachment=True, download_name=zip_name)
 
+def load_cleaner_manifest():
+    manifest_path = CURATING_REPORT_DIR / "photo-pairs" / "photo-duplicates-manifest.json"
+    if not manifest_path.exists():
+        return None, manifest_path
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        return json.load(handle), manifest_path
+
+def resolve_cleaner_report_file(relative_path):
+    candidate = Path(str(relative_path or ""))
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    base = CURATING_REPORT_DIR.resolve()
+    resolved = (base / candidate).resolve()
+    if resolved != base and base not in resolved.parents:
+        return None
+    return resolved
+
 def convert_media(input_path, output_ext):
     output_ext = output_ext.lower().lstrip(".")
     src_ext = input_path.suffix.lower().lstrip(".")
@@ -142,21 +205,40 @@ def convert_media(input_path, output_ext):
         return out_path
     raise ValueError(f"Cannot convert {src_ext} to {output_ext}")
 
-def compress_video_full_hd(input_path, out_path=None):
+def normalize_preset(preset):
+    key = str(preset or "").strip().lower()
+    key = PRESET_ALIASES.get(key, key)
+    if key not in VIDEO_PRESETS:
+        raise ValueError(f"Unbekanntes Preset: {preset}")
+    return key
+
+def preset_for_index(index, default="medium"):
+    presets = request.form.getlist("presets")
+    if index < len(presets) and presets[index]:
+        return normalize_preset(presets[index])
+    return normalize_preset(request.form.get("preset", default))
+
+def compress_video(input_path, preset="medium", out_path=None):
+    preset_key = normalize_preset(preset)
+    cfg = VIDEO_PRESETS[preset_key]
     out_path = Path(out_path) if out_path else OUTPUT_DIR / (uuid.uuid4().hex + ".mp4")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    vf = "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    vf = (
+        f"scale=w='min({cfg['max_width']},iw)':"
+        f"h='min({cfg['max_height']},ih)':"
+        "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    )
     cmd = [
         "ffmpeg", "-y", "-i", str(input_path),
         "-map", "0:v:0", "-map", "0:a?",
         "-map_metadata", "0",
         "-vf", vf,
         "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "26",
+        "-preset", cfg["ffmpeg_preset"],
+        "-crf", cfg["crf"],
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-b:a", cfg["audio_bitrate"],
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -164,6 +246,9 @@ def compress_video_full_hd(input_path, out_path=None):
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-1200:])
     return out_path
+
+def compress_video_full_hd(input_path, out_path=None):
+    return compress_video(input_path, "medium", out_path)
 
 PAPER_SIZES_MM = {
     "A4":  (210, 297),
@@ -282,6 +367,80 @@ def make_poster_pdf(img_path, grid, dpi=150, fit="contain",
 def index():
     return render_template_string(HTML)
 
+@app.route("/cleaner-data")
+def cleaner_data():
+    manifest, manifest_path = load_cleaner_manifest()
+    if not manifest:
+        return jsonify(
+            ok=False,
+            error="Cleaner-Manifest nicht gefunden",
+            report_dir=str(CURATING_REPORT_DIR),
+            expected=str(manifest_path),
+        ), 404
+
+    pairs = []
+    for pair in manifest.get("pairs", []):
+        preview = pair.get("previewPng")
+        pairs.append({
+            "id": pair.get("id"),
+            "fileName": pair.get("fileName"),
+            "sizeBytes": pair.get("sizeBytes", 0),
+            "sizeHuman": pair.get("sizeHuman", ""),
+            "canonical": pair.get("canonical", {}),
+            "candidate": pair.get("candidate", {}),
+            "recommendation": pair.get("recommendation", ""),
+            "previewStatus": pair.get("previewStatus", ""),
+            "previewUrl": f"/cleaner-preview/{preview}" if preview else None,
+        })
+
+    return jsonify(
+        ok=True,
+        mode=manifest.get("mode", "audit-only"),
+        generatedAt=manifest.get("generatedAt"),
+        totalDuplicateCandidates=manifest.get("totalDuplicateCandidates", 0),
+        totalPhotoPairs=manifest.get("totalPhotoPairs", len(pairs)),
+        reportDir=str(CURATING_REPORT_DIR),
+        pairs=pairs,
+    )
+
+@app.route("/cleaner-preview/<path:relative_path>")
+def cleaner_preview(relative_path):
+    preview_path = resolve_cleaner_report_file(relative_path)
+    if not preview_path or not preview_path.exists() or preview_path.suffix.lower() != ".png":
+        return jsonify(error="Preview nicht gefunden"),404
+    return send_file(preview_path, mimetype="image/png")
+
+@app.route("/cleaner-selection", methods=["POST"])
+def cleaner_selection():
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids", [])
+    if not isinstance(ids, list):
+        return jsonify(error="ids muss eine Liste sein"),400
+    selected = {str(item) for item in ids}
+    manifest, _ = load_cleaner_manifest()
+    if not manifest:
+        return jsonify(error="Cleaner-Manifest nicht gefunden"),404
+    pairs = [pair for pair in manifest.get("pairs", []) if str(pair.get("id")) in selected]
+    out_path = CURATING_REPORT_DIR / "cleaner-selected-review.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as handle:
+        json.dump({
+            "mode": "audit-only",
+            "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "selectedCount": len(pairs),
+            "selectedIds": sorted(selected),
+            "pairs": pairs,
+            "safetyNote": "Nur Review-Auswahl. Keine Datei wurde geloescht, verschoben oder umbenannt.",
+        }, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    return jsonify(ok=True, count=len(pairs), path=str(out_path))
+
+@app.route("/open-cleaner-report-folder", methods=["POST"])
+def open_cleaner_report_folder():
+    CURATING_REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["open", str(CURATING_REPORT_DIR)], check=False)
+    return jsonify(ok=True, report_dir=str(CURATING_REPORT_DIR))
+
 @app.route("/convert", methods=["POST"])
 def convert():
     if "file" not in request.files: return jsonify(error="No file"),400
@@ -330,15 +489,16 @@ def compress_videos():
                 raise ValueError(f"{file.filename} ist kein unterstuetztes Video")
             tmp = save_upload(file)
             tmp_paths.append(tmp)
-            out = compress_video_full_hd(tmp)
-            outputs.append((out, f"{safe_stem(file.filename)}_full_hd.mp4"))
+            preset_key = preset_for_index(len(outputs))
+            out = compress_video(tmp, preset_key)
+            outputs.append((out, f"{safe_stem(file.filename)}_{VIDEO_PRESETS[preset_key]['slug']}.mp4"))
     except Exception as e:
         return jsonify(error=str(e)),500
     finally:
         for tmp in tmp_paths:
             tmp.unlink(missing_ok=True)
 
-    return send_outputs(outputs, "full_hd_videos.zip")
+    return send_outputs(outputs, "optimierte_videos.zip")
 
 @app.route("/compress-videos-save", methods=["POST"])
 def compress_videos_save():
@@ -347,30 +507,74 @@ def compress_videos_save():
 
     tmp_paths = []
     saved = []
+    zip_entries = []
+    make_zip = request.form.get("make_zip", "0") == "1"
     try:
         CLOUD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        for file in files:
+        for idx, file in enumerate(files):
             src_ext = Path(file.filename).suffix.lower().lstrip(".")
             if get_category(src_ext) != "video":
                 raise ValueError(f"{file.filename} ist kein unterstuetztes Video")
             tmp = save_upload(file)
             tmp_paths.append(tmp)
-            out_name = f"{safe_stem(file.filename)}_full_hd.mp4"
+            preset_key = preset_for_index(idx)
+            original_size = tmp.stat().st_size
+            out_name = f"{safe_stem(file.filename)}_{VIDEO_PRESETS[preset_key]['slug']}.mp4"
             out_path = unique_output_path(CLOUD_OUTPUT_DIR, out_name)
-            compress_video_full_hd(tmp, out_path)
-            saved.append({"name": out_path.name, "path": str(out_path)})
+            compress_video(tmp, preset_key, out_path)
+            output_size = out_path.stat().st_size
+            saved.append({
+                "name": out_path.name,
+                "path": str(out_path),
+                "preset": preset_key,
+                "preset_label": VIDEO_PRESETS[preset_key]["label"],
+                "original_size": original_size,
+                "output_size": output_size,
+                "saved_bytes": max(0, original_size - output_size),
+                "saved_percent": round(max(0, original_size - output_size) / original_size * 100, 1) if original_size else 0,
+            })
+            zip_entries.append((out_path, out_path.name))
     except Exception as e:
         return jsonify(error=str(e)),500
     finally:
         for tmp in tmp_paths:
             tmp.unlink(missing_ok=True)
 
+    zip_file = None
+    if make_zip and zip_entries:
+        zip_path = unique_output_path(CLOUD_OUTPUT_DIR, f"universal_converter_{int(time.time())}.zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for out_path, arcname in zip_entries:
+                zf.write(out_path, arcname=arcname)
+        zip_file = {"name": zip_path.name, "path": str(zip_path), "size": zip_path.stat().st_size}
+
     return jsonify(
         ok=True,
         count=len(saved),
         output_dir=str(CLOUD_OUTPUT_DIR),
         files=saved,
+        zip_file=zip_file,
     )
+
+@app.route("/zip-export-files", methods=["POST"])
+def zip_export_files():
+    data = request.get_json(silent=True) or {}
+    names = data.get("files", [])
+    if not isinstance(names, list) or not names:
+        return jsonify(error="No files"),400
+    CLOUD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in names:
+        safe_name = Path(str(name)).name
+        path = (CLOUD_OUTPUT_DIR / safe_name).resolve()
+        if path.parent != CLOUD_OUTPUT_DIR.resolve() or not path.exists() or not path.is_file():
+            return jsonify(error=f"Datei nicht gefunden: {safe_name}"),404
+        paths.append(path)
+    zip_path = unique_output_path(CLOUD_OUTPUT_DIR, f"universal_converter_{int(time.time())}.zip")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for path in paths:
+            zf.write(path, arcname=path.name)
+    return jsonify(ok=True, zip_file={"name": zip_path.name, "path": str(zip_path), "size": zip_path.stat().st_size})
 
 @app.route("/open-output-folder", methods=["POST"])
 def open_output_folder():
@@ -422,14 +626,14 @@ HTML = r"""<!DOCTYPE html>
 body{background:var(--bg);color:var(--text);font-family:var(--font-main);min-height:100vh;overflow-x:hidden}
 body::before{content:'';position:fixed;inset:0;z-index:0;background-image:linear-gradient(var(--border) 1px,transparent 1px),linear-gradient(90deg,var(--border) 1px,transparent 1px);background-size:60px 60px;mask-image:radial-gradient(ellipse 80% 80% at 50% 20%,black 30%,transparent 100%);pointer-events:none}
 .glow{position:fixed;top:-20%;left:50%;transform:translateX(-50%);width:600px;height:400px;background:radial-gradient(ellipse,rgba(232,255,71,.07) 0%,transparent 70%);pointer-events:none;z-index:0}
-.wrap{position:relative;z-index:1;max-width:880px;margin:0 auto;padding:40px 22px 80px}
+.wrap{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:34px 22px 80px}
 .app-close{position:fixed;top:18px;right:18px;z-index:5;padding:8px 12px;border-radius:8px;border:1.5px solid var(--border);background:rgba(18,18,26,.86);color:var(--muted);font-family:var(--font-main);font-size:.78rem;font-weight:800;text-transform:uppercase;cursor:pointer;transition:all .16s}
 .app-close:hover{border-color:var(--accent2);color:var(--accent2);background:rgba(255,107,53,.1)}
-header{text-align:center;margin-bottom:42px}
+header{text-align:left;margin-bottom:22px}
 .logo{font-size:.75rem;letter-spacing:0;color:var(--accent);font-family:var(--font-mono);text-transform:uppercase;margin-bottom:13px}
-h1{font-size:clamp(2.45rem,5.4vw,3.65rem);font-weight:800;line-height:1.04;background:linear-gradient(135deg,#fff 30%,var(--accent) 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+h1{font-size:clamp(2rem,4vw,3rem);font-weight:800;line-height:1.04;background:linear-gradient(135deg,#fff 30%,var(--accent) 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
 .sub{margin-top:12px;color:var(--muted);font-size:.98rem;line-height:1.45}
-.tabs{display:flex;gap:0;margin-bottom:30px;border:1.5px solid var(--border);border-radius:var(--r);overflow:hidden}
+.tabs{display:flex;gap:0;margin-bottom:24px;border:1.5px solid var(--border);border-radius:var(--r);overflow:hidden}
 .tab{flex:1;padding:16px 13px;text-align:center;cursor:pointer;font-family:var(--font-main);font-size:1.05rem;font-weight:800;letter-spacing:0;text-transform:uppercase;transition:all .2s;color:var(--muted);background:var(--surface);border:none}
 .tab:not(:last-child){border-right:1.5px solid var(--border)}
 .tab.active{background:rgba(232,255,71,.07);color:var(--accent)}
@@ -534,7 +738,77 @@ input[type=file]{display:none}
 .tag.v{background:rgba(255,107,53,.13);color:var(--accent2);border:1px solid rgba(255,107,53,.27)}
 .tag.a{background:rgba(100,180,255,.09);color:#64b4ff;border:1px solid rgba(100,180,255,.21)}
 .tag.i{background:rgba(160,100,255,.09);color:var(--purple);border:1px solid rgba(160,100,255,.21)}
+.cockpit{display:grid;gap:14px}
+.toolbar{display:grid;grid-template-columns:minmax(300px,1fr) 240px 220px;gap:10px;align-items:stretch}
+.mini-drop{border:1.5px dashed var(--border);border-radius:8px;background:var(--surface);padding:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;min-height:74px}
+.mini-drop:hover,.mini-drop.over{border-color:var(--accent);background:rgba(232,255,71,.04)}
+.mini-title{font-weight:800;font-size:1rem}
+.mini-sub{color:var(--muted);font-size:.8rem;line-height:1.35;margin-top:3px}
+.tool-btn{border:1.5px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-family:var(--font-main);font-size:.86rem;font-weight:800;text-transform:uppercase;cursor:pointer;padding:10px 12px;transition:all .16s}
+.tool-btn:hover{border-color:var(--accent);color:var(--accent);background:rgba(232,255,71,.05)}
+.tool-btn.warn:hover{border-color:var(--accent2);color:var(--accent2);background:rgba(255,107,53,.08)}
+.tool-btn:disabled{opacity:.35;cursor:not-allowed}
+.select-row,.preset-row{display:flex;gap:7px;flex-wrap:wrap}
+.select-row{align-items:center}
+.preset-row{justify-content:flex-end}
+.seg{border:1.5px solid var(--border);background:var(--surface);color:var(--muted);border-radius:8px;padding:8px 11px;font-family:var(--font-main);font-size:.78rem;font-weight:800;text-transform:uppercase;cursor:pointer;transition:all .14s}
+.seg:hover,.seg.active{border-color:var(--accent);color:var(--accent);background:rgba(232,255,71,.06)}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:9px}
+.kpi{border:1.5px solid var(--border);background:var(--surface);border-radius:8px;padding:11px;min-width:0}
+.kpi span{display:block;color:var(--muted);font-size:.68rem;font-weight:800;text-transform:uppercase;margin-bottom:4px}
+.kpi strong{display:block;font-size:1.08rem;line-height:1.2}
+.opt-layout{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:13px;align-items:start}
+.opt-main,.detail{border:1.5px solid var(--border);background:rgba(18,18,26,.9);border-radius:8px;overflow:hidden}
+.list-head{display:grid;grid-template-columns:38px 78px minmax(170px,1fr) 90px 76px 94px 118px 62px 100px 90px;gap:9px;align-items:center;padding:9px 11px;border-bottom:1px solid var(--border);color:var(--muted);font-size:.66rem;font-family:var(--font-mono);text-transform:uppercase}
+.video-list{display:grid}
+.opt-row{display:grid;grid-template-columns:38px 78px minmax(170px,1fr) 90px 76px 94px 118px 62px 100px 90px;gap:9px;align-items:center;padding:10px 11px;border-bottom:1px solid rgba(30,30,46,.85);cursor:pointer;transition:background .14s}
+.opt-row:last-child{border-bottom:none}
+.opt-row:hover,.opt-row.active{background:rgba(232,255,71,.035)}
+.check{width:18px;height:18px;accent-color:#e8ff47;cursor:pointer}
+.thumb{width:74px;height:42px;background:#030306;border:1px solid var(--border);border-radius:6px;object-fit:cover;display:block}
+.thumb.empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-family:var(--font-mono);font-size:.58rem}
+.vfile{min-width:0}
+.vfile strong{display:block;font-size:.88rem;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vfile span,.cell-muted{display:block;color:var(--muted);font-size:.72rem;line-height:1.35;margin-top:2px}
+.cell{font-family:var(--font-mono);font-size:.72rem;line-height:1.35;color:var(--text)}
+.save{color:var(--accent);font-weight:800}
+.row-preset{width:100%;padding:7px 8px;border:1.5px solid var(--border);border-radius:7px;background:#0f0f17;color:var(--text);font-family:var(--font-main);font-size:.77rem;font-weight:700}
+.status{font-size:.68rem;color:var(--muted);line-height:1.35}
+.status.ok{color:var(--accent)}.status.err{color:#ff6b6b}.status.run{color:#64b4ff}
+.detail{position:sticky;top:72px;padding:13px;display:grid;gap:12px}
+.detail-preview{aspect-ratio:16/9;background:#030306;border:1.5px solid var(--border);border-radius:8px;overflow:hidden;display:grid;place-items:center;color:var(--muted);font-size:.75rem}
+.detail-preview img,.detail-preview video{width:100%;height:100%;object-fit:cover}
+.detail h2{font-size:1.05rem;line-height:1.25;word-break:break-word}
+.detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.detail-metric{border:1px solid var(--border);border-radius:8px;padding:9px;background:#0f0f17}
+.detail-metric span{display:block;color:var(--muted);font-size:.65rem;text-transform:uppercase;font-weight:800;margin-bottom:3px}
+.detail-metric strong{font-size:.92rem}
+.detail-empty{color:var(--muted);font-size:.85rem;line-height:1.45}
+.progress-line{height:4px;border-radius:99px;background:var(--border);overflow:hidden;margin-top:5px}
+.progress-line i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}
+.zip-check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:.82rem;font-weight:700}
+.batch-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px;border:1.5px solid var(--border);border-radius:8px;background:rgba(18,18,26,.75)}
+.batch-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.empty-state{padding:18px;color:var(--muted);font-size:.9rem;line-height:1.5;text-align:center}
+.cleaner-cockpit{display:grid;gap:14px}
+.cleaner-toolbar{align-items:center}
+.cleaner-status{font-family:var(--font-mono);font-size:.72rem;color:var(--muted);line-height:1.4;text-align:right}
+.cleaner-list{display:grid;gap:9px}
+.cleaner-row{display:grid;grid-template-columns:34px 170px minmax(0,1fr) 108px;gap:12px;align-items:center;border:1.5px solid var(--border);border-radius:8px;background:rgba(18,18,26,.72);padding:10px;transition:all .16s}
+.cleaner-row.selected{border-color:var(--accent);background:rgba(232,255,71,.05)}
+.cleaner-preview{width:170px;aspect-ratio:2.18/1;border:1px solid var(--border);border-radius:7px;background:#050509;object-fit:cover}
+.cleaner-info{min-width:0;display:grid;gap:6px}
+.cleaner-name{font-weight:800;line-height:1.25;word-break:break-word}
+.cleaner-paths{display:grid;gap:4px;font-family:var(--font-mono);font-size:.66rem;color:var(--muted);line-height:1.35}
+.cleaner-path{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cleaner-path strong{color:var(--accent);font-family:var(--font-main);font-size:.64rem;text-transform:uppercase;margin-right:5px}
+.cleaner-meta{display:grid;gap:7px;justify-items:end}
+.cleaner-badge{border:1px solid rgba(232,255,71,.28);border-radius:99px;padding:4px 8px;color:var(--accent);font-family:var(--font-mono);font-size:.62rem;text-transform:uppercase;text-align:center}
+.cleaner-placeholder{color:var(--accent2)}
+@media(max-width:820px){.cleaner-row{grid-template-columns:28px 118px minmax(0,1fr);align-items:start}.cleaner-preview{width:118px}.cleaner-meta{grid-column:3;justify-items:start}.cleaner-status{text-align:left}.cleaner-toolbar{display:grid}}
 @media(max-width:760px){.target-strip,.format-grid{grid-template-columns:1fr}}
+@media(max-width:1020px){.toolbar{grid-template-columns:1fr}.preset-row{justify-content:flex-start}.kpis{grid-template-columns:repeat(2,1fr)}.opt-layout{grid-template-columns:1fr}.detail{position:static}.list-head{display:none}.opt-row{grid-template-columns:32px 82px 1fr;align-items:start}.opt-row .cell,.opt-row .row-preset,.opt-row .status{grid-column:3}.opt-row .cell:nth-of-type(n){display:block}.thumb{width:82px;height:46px}.batch-bar{display:grid}}
+@media(max-width:560px){.kpis{grid-template-columns:1fr}.select-row,.preset-row,.batch-actions{display:grid;grid-template-columns:1fr}.tool-btn,.seg{width:100%}}
 .div{border:none;border-top:1px solid var(--border);margin:26px 0}
 .toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(100px);padding:10px 22px;border-radius:99px;font-family:var(--font-mono);font-size:.77rem;transition:transform .4s cubic-bezier(.34,1.56,.64,1);z-index:999;pointer-events:none}
 .toast.show{transform:translateX(-50%) translateY(0)}
@@ -550,17 +824,84 @@ footer{text-align:center;color:var(--muted);font-family:var(--font-mono);font-si
 
 <header>
   <div class="logo">&#10022; Universal Converter</div>
-  <h1>Universal<br>Converter</h1>
-  <p class="sub">Video &middot; Audio &middot; Bild &middot; Poster-Druck</p>
+  <h1>Universal Converter</h1>
+  <p class="sub">Lokales Video-Cockpit &middot; Medienkonverter &middot; Poster-Druck</p>
 </header>
 
 <div class="tabs">
-  <button class="tab active" data-mode="convert">&#x1F504; Konvertieren</button>
+  <button class="tab active" data-mode="optimize">&#x1F39E; Videos optimieren</button>
+  <button class="tab" data-mode="convert">&#x1F504; Konvertieren</button>
   <button class="tab" data-mode="poster">&#x1F5A8; Poster-Druck</button>
+  <button class="tab" data-mode="cleaner">&#x1F9F9; Cleaner</button>
+</div>
+
+<!-- OPTIMIZE -->
+<div class="panel active" id="panel-optimize">
+  <div class="cockpit">
+    <div class="toolbar">
+      <div class="mini-drop" id="opt-drop">
+        <div>
+          <div class="mini-title">Videos oder Ordner hineinziehen</div>
+          <div class="mini-sub">Finder, iCloud-Ordner oder Fotos-Export. Originale werden nicht gel&ouml;scht.</div>
+        </div>
+        <button type="button" class="tool-btn" id="opt-files">Dateien</button>
+      </div>
+      <button type="button" class="tool-btn" id="opt-folder">Ordner w&auml;hlen</button>
+      <button type="button" class="tool-btn" id="opt-open-output">Exportordner &ouml;ffnen</button>
+      <input type="file" id="opt-file-input" multiple accept="video/*,.mp4,.mov,.avi,.mkv,.webm,.flv,.wmv,.m4v,.3gp,.ts,.ogv">
+      <input type="file" id="opt-folder-input" multiple webkitdirectory directory>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><span>Videos</span><strong id="kpi-count">0</strong></div>
+      <div class="kpi"><span>Gesamtgr&ouml;&szlig;e</span><strong id="kpi-total">0 MB</strong></div>
+      <div class="kpi"><span>Ausgew&auml;hlt</span><strong id="kpi-selected-size">0 MB</strong></div>
+      <div class="kpi"><span>Einsparung</span><strong id="kpi-saving">0 MB</strong></div>
+      <div class="kpi"><span>Anzahl Auswahl</span><strong id="kpi-selected-count">0</strong></div>
+    </div>
+
+    <div class="batch-bar">
+      <div class="select-row">
+        <button type="button" class="tool-btn" id="select-big">Gro&szlig;e ausw&auml;hlen</button>
+        <button type="button" class="tool-btn" id="select-all">Alle ausw&auml;hlen</button>
+        <button type="button" class="tool-btn warn" id="select-none">Auswahl entfernen</button>
+        <select class="row-preset" id="sort-by" aria-label="Sortierung">
+          <option value="size">Sortierung: Gr&ouml;&szlig;e</option>
+          <option value="date">Sortierung: Datum</option>
+          <option value="duration">Sortierung: Dauer</option>
+          <option value="name">Sortierung: Name</option>
+          <option value="saving">Sortierung: Einsparung</option>
+        </select>
+      </div>
+      <div class="batch-actions">
+        <div class="preset-row" id="global-presets">
+          <button type="button" class="seg" data-preset="optimal">Optimal</button>
+          <button type="button" class="seg active" data-preset="medium">Mittel</button>
+          <button type="button" class="seg" data-preset="max">Max</button>
+        </div>
+        <label class="zip-check"><input type="checkbox" id="make-zip"> ZIP nach Export</label>
+        <button type="button" class="tool-btn" id="compress-selected" disabled>Ausgew&auml;hlte komprimieren</button>
+      </div>
+    </div>
+
+    <div class="opt-layout">
+      <div class="opt-main">
+        <div class="list-head">
+          <div></div><div>Preview</div><div>Name</div><div>Vorher</div><div>Dauer</div><div>Aufl&ouml;sung</div><div>Datum</div><div>Ziel</div><div>Preset</div><div>Status</div>
+        </div>
+        <div class="video-list" id="opt-list">
+          <div class="empty-state">Ziehe Videos oder einen Ordner hinein. Die gr&ouml;&szlig;ten Dateien stehen automatisch oben.</div>
+        </div>
+      </div>
+      <aside class="detail" id="opt-detail">
+        <div class="detail-empty">W&auml;hle ein Video aus der Liste, um Vorschau, Preset und Einsparung zu sehen.</div>
+      </aside>
+    </div>
+  </div>
 </div>
 
 <!-- CONVERT -->
-<div class="panel active" id="panel-convert">
+<div class="panel" id="panel-convert">
   <div class="dz" id="dz-c"><span class="dz-icon">&#x2B06;</span><div class="dz-title">Dateien hierher ziehen</div><div class="dz-sub">mehrere Videos aus iCloud/Finder oder klicken</div><div class="fc" id="fc-c"></div><input type="file" id="fi-c" multiple></div>
   <div id="fmt-s" style="display:none;margin-top:24px">
     <hr class="div" style="margin-top:0">
@@ -670,6 +1011,34 @@ footer{text-align:center;color:var(--muted);font-family:var(--font-mono);font-si
   <div class="pw" id="pw-p"><div class="pb"><div class="pf p" id="pf-p"></div></div><div class="pl" id="pl-p">PDF wird erstellt&hellip;</div></div>
 </div>
 
+<!-- CLEANER -->
+<div class="panel" id="panel-cleaner">
+  <div class="cleaner-cockpit">
+    <div class="batch-bar cleaner-toolbar">
+      <div class="select-row">
+        <button type="button" class="tool-btn" id="cleaner-refresh">Aktualisieren</button>
+        <button type="button" class="tool-btn" id="cleaner-select-all">Alle ausw&auml;hlen</button>
+        <button type="button" class="tool-btn warn" id="cleaner-select-none">Auswahl entfernen</button>
+        <button type="button" class="tool-btn" id="cleaner-save" disabled>Auswahl speichern</button>
+        <button type="button" class="tool-btn" id="cleaner-open">Reportordner &ouml;ffnen</button>
+      </div>
+      <div class="cleaner-status" id="cleaner-status">Report wird geladen</div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><span>Foto-Paare</span><strong id="cleaner-total">0</strong></div>
+      <div class="kpi"><span>Ausgew&auml;hlt</span><strong id="cleaner-selected-count">0</strong></div>
+      <div class="kpi"><span>Auswahlgr&ouml;&szlig;e</span><strong id="cleaner-selected-size">0 MB</strong></div>
+      <div class="kpi"><span>Vorschauen</span><strong id="cleaner-previews">0</strong></div>
+      <div class="kpi"><span>Modus</span><strong id="cleaner-mode">Audit</strong></div>
+    </div>
+
+    <div class="cleaner-list" id="cleaner-list">
+      <div class="empty-state">Cleaner-Report wird geladen.</div>
+    </div>
+  </div>
+</div>
+
 <hr class="div">
 <div class="lower-overview">
   <div>
@@ -713,6 +1082,7 @@ footer{text-align:center;color:var(--muted);font-family:var(--font-mono);font-si
 document.querySelectorAll(".tab").forEach(t=>t.addEventListener("click",()=>{
   document.querySelectorAll(".tab,.panel").forEach(x=>x.classList.remove("active"));
   t.classList.add("active"); document.getElementById("panel-"+t.dataset.mode).classList.add("active");
+  if(t.dataset.mode==="cleaner")loadCleanerData();
 }));
 
 document.getElementById("app-close").addEventListener("click",async()=>{
@@ -788,6 +1158,89 @@ async function runJson(pfId,plId,pwId,btnId,label,fn){
   }catch(e){clearInterval(iv);pf.style.width="0%";pl.textContent="";toast("&#10007; "+e.message,"err")}
   btn.disabled=false;
 }
+
+// CLEANER
+let cleanerPairs=[],cleanerSelected=new Set(),cleanerLoaded=false;
+function providerName(p){return p==="icloud"?"iCloud":p==="googledrive"?"Google Drive":p==="onedrive"?"OneDrive":p||"Cloud"}
+function fileRef(file){return `${providerName(file.provider)}: ${file.relativePath||""}`}
+function updateCleanerStats(data={}){
+  const selected=cleanerPairs.filter(p=>cleanerSelected.has(p.id));
+  const previewCount=cleanerPairs.filter(p=>p.previewUrl).length;
+  document.getElementById("cleaner-total").textContent=String(cleanerPairs.length);
+  document.getElementById("cleaner-selected-count").textContent=String(selected.length);
+  document.getElementById("cleaner-selected-size").textContent=fmtSize(selected.reduce((s,p)=>s+(p.sizeBytes||0),0));
+  document.getElementById("cleaner-previews").textContent=String(previewCount);
+  document.getElementById("cleaner-mode").textContent=(data.mode||"audit-only").replace("-only","");
+  document.getElementById("cleaner-save").disabled=!selected.length;
+}
+function renderCleaner(data={}){
+  updateCleanerStats(data);
+  const list=document.getElementById("cleaner-list");
+  if(!cleanerPairs.length){
+    list.innerHTML='<div class="empty-state">Keine Foto-Paare im Cleaner-Report.</div>';
+    return;
+  }
+  list.innerHTML=cleanerPairs.map(pair=>{
+    const selected=cleanerSelected.has(pair.id);
+    const placeholder=(pair.previewStatus||"").includes("placeholder");
+    return `<div class="cleaner-row ${selected?"selected":""}" data-id="${esc(pair.id)}">
+      <input class="check cleaner-check" type="checkbox" ${selected?"checked":""} data-id="${esc(pair.id)}">
+      ${pair.previewUrl?`<img class="cleaner-preview" loading="lazy" src="${esc(pair.previewUrl)}" alt="">`:'<div class="cleaner-preview"></div>'}
+      <div class="cleaner-info">
+        <div class="cleaner-name">${esc(pair.id)} &middot; ${esc(pair.fileName||"")}</div>
+        <div class="cleaner-paths">
+          <div class="cleaner-path" title="${esc(fileRef(pair.canonical||{}))}"><strong>Behalten</strong>${esc(fileRef(pair.canonical||{}))}</div>
+          <div class="cleaner-path" title="${esc(fileRef(pair.candidate||{}))}"><strong>Pr&uuml;fen</strong>${esc(fileRef(pair.candidate||{}))}</div>
+        </div>
+      </div>
+      <div class="cleaner-meta">
+        <div class="cleaner-badge">${esc(pair.sizeHuman||fmtSize(pair.sizeBytes||0))}</div>
+        <div class="status ${placeholder?"cleaner-placeholder":""}">${placeholder?"Platzhalter":"PNG"}</div>
+      </div>
+    </div>`;
+  }).join("");
+  list.querySelectorAll(".cleaner-row").forEach(row=>row.addEventListener("click",e=>{
+    if(e.target.closest("input"))return;
+    const id=row.dataset.id;
+    cleanerSelected.has(id)?cleanerSelected.delete(id):cleanerSelected.add(id);
+    renderCleaner(data);
+  }));
+  list.querySelectorAll(".cleaner-check").forEach(ch=>ch.addEventListener("change",e=>{
+    e.target.checked?cleanerSelected.add(e.target.dataset.id):cleanerSelected.delete(e.target.dataset.id);
+    renderCleaner(data);
+  }));
+}
+async function loadCleanerData(force=false){
+  if(cleanerLoaded&&!force)return;
+  const status=document.getElementById("cleaner-status");
+  status.textContent="Report wird geladen";
+  try{
+    const res=await fetch("/cleaner-data");
+    const data=await res.json();
+    if(!res.ok)throw new Error(data.error||"Cleaner-Report nicht verfuegbar");
+    cleanerPairs=data.pairs||[];
+    cleanerLoaded=true;
+    status.textContent=`${data.totalPhotoPairs||cleanerPairs.length} Foto-Paare · ${data.generatedAt||""}`;
+    renderCleaner(data);
+  }catch(e){
+    cleanerPairs=[];cleanerLoaded=false;updateCleanerStats();
+    document.getElementById("cleaner-list").innerHTML=`<div class="empty-state">${esc(e.message)}</div>`;
+    status.textContent="Kein Report";
+  }
+}
+document.getElementById("cleaner-refresh").addEventListener("click",()=>loadCleanerData(true));
+document.getElementById("cleaner-select-all").addEventListener("click",()=>{cleanerPairs.forEach(p=>cleanerSelected.add(p.id));renderCleaner()});
+document.getElementById("cleaner-select-none").addEventListener("click",()=>{cleanerSelected.clear();renderCleaner()});
+document.getElementById("cleaner-open").addEventListener("click",async()=>{
+  const res=await fetch("/open-cleaner-report-folder",{method:"POST"});
+  toast(res.ok?"Reportordner geoeffnet":"&#10007; Reportordner nicht geoeffnet",res.ok?"ok":"err");
+});
+document.getElementById("cleaner-save").addEventListener("click",async()=>{
+  const res=await fetch("/cleaner-selection",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ids:[...cleanerSelected]})});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok){toast("&#10007; "+(data.error||"Auswahl konnte nicht gespeichert werden"),"err");return}
+  toast(`${data.count} Cleaner-Kandidaten gespeichert`,"ok");
+});
 
 // CONVERT
 let cFiles=[],cFmt=null,cMode="convert",aCat="all";
@@ -868,6 +1321,298 @@ async function analyzeVideos(files){
   if(token!==analysisToken)return;
   renderVideoReport(files.map((file,i)=>({file,meta:metas[i]})),false);
 }
+
+// VIDEO OPTIMIZER
+const OPT_PRESETS={
+  optimal:{label:"Optimal",w:1920,h:1080,audio:160,base:3600,source:.9,fallback:.55},
+  medium:{label:"Mittel",w:1920,h:1080,audio:128,base:2400,source:.72,fallback:.36},
+  max:{label:"Max",w:1280,h:720,audio:96,base:1300,source:.55,fallback:.22}
+};
+const BIG_LIMIT=100*1024*1024;
+let optItems=[],optSort="size",optActiveId=null,optBusy=false;
+const optDrop=document.getElementById("opt-drop");
+const optFileInput=document.getElementById("opt-file-input");
+const optFolderInput=document.getElementById("opt-folder-input");
+const optList=document.getElementById("opt-list");
+const optDetail=document.getElementById("opt-detail");
+const compressSelectedBtn=document.getElementById("compress-selected");
+function fmtDate(ts){
+  if(!ts)return "Datum unbekannt";
+  return new Date(ts).toLocaleDateString("de-DE",{year:"2-digit",month:"2-digit",day:"2-digit"});
+}
+function fmtSaving(bytes){
+  return bytes>0?fmtSize(bytes):"0 MB";
+}
+function optTargetRes(meta,presetKey){
+  const p=OPT_PRESETS[presetKey]||OPT_PRESETS.medium;
+  if(!meta||!meta.width||!meta.height)return {w:p.w,h:p.h,text:`max. ${p.w}&times;${p.h}`};
+  const scale=Math.min(1,p.w/meta.width,p.h/meta.height);
+  const w=Math.max(2,Math.round(meta.width*scale/2)*2);
+  const h=Math.max(2,Math.round(meta.height*scale/2)*2);
+  return {w,h,text:`${w}&times;${h}`};
+}
+function estimatePresetBytes(item,presetKey=item.preset){
+  const p=OPT_PRESETS[presetKey]||OPT_PRESETS.medium;
+  const file=item.file,meta=item.meta;
+  if(!meta||!Number.isFinite(meta.duration)||meta.duration<=0)return file.size*p.fallback;
+  const target=optTargetRes(meta,presetKey);
+  const pixels=target.w*target.h;
+  const resFactor=Math.max(.18,Math.min(1,pixels/(1920*1080)));
+  const sourceKbps=(file.size*8)/(meta.duration*1000);
+  const videoKbps=Math.max(320,Math.min(p.base*resFactor,sourceKbps*p.source));
+  return ((videoKbps+p.audio)*1000/8)*meta.duration*1.04;
+}
+function expectedSaving(item){
+  return Math.max(0,item.file.size-estimatePresetBytes(item));
+}
+function itemSignature(file){return `${file.name}|${file.size}|${file.lastModified}`}
+function sortOptItems(items){
+  const sorted=[...items];
+  const dir=optSort==="name"?1:-1;
+  sorted.sort((a,b)=>{
+    if(optSort==="name")return a.file.name.localeCompare(b.file.name,"de");
+    if(optSort==="date")return ((a.file.lastModified||0)-(b.file.lastModified||0))*dir;
+    if(optSort==="duration")return (((a.meta&&a.meta.duration)||0)-((b.meta&&b.meta.duration)||0))*dir;
+    if(optSort==="saving")return (expectedSaving(a)-expectedSaving(b))*dir;
+    return (a.file.size-b.file.size)*dir;
+  });
+  return sorted;
+}
+function updateKpis(){
+  const total=optItems.reduce((s,i)=>s+i.file.size,0);
+  const selected=optItems.filter(i=>i.selected);
+  const selSize=selected.reduce((s,i)=>s+i.file.size,0);
+  const saving=selected.reduce((s,i)=>s+expectedSaving(i),0);
+  document.getElementById("kpi-count").textContent=String(optItems.length);
+  document.getElementById("kpi-total").textContent=fmtSize(total);
+  document.getElementById("kpi-selected-size").textContent=fmtSize(selSize);
+  document.getElementById("kpi-saving").textContent=fmtSaving(saving);
+  document.getElementById("kpi-selected-count").textContent=String(selected.length);
+  compressSelectedBtn.disabled=optBusy||!selected.length;
+}
+function renderOptList(){
+  updateKpis();
+  if(!optItems.length){
+    optList.innerHTML='<div class="empty-state">Ziehe Videos oder einen Ordner hinein. Die gr&ouml;&szlig;ten Dateien stehen automatisch oben.</div>';
+    renderOptDetail();
+    return;
+  }
+  optList.innerHTML=sortOptItems(optItems).map(item=>{
+    const meta=item.meta;
+    const preset=OPT_PRESETS[item.preset]||OPT_PRESETS.medium;
+    const after=item.result?item.result.output_size:estimatePresetBytes(item);
+    const saving=item.result?item.result.saved_bytes:Math.max(0,item.file.size-after);
+    const res=meta&&meta.width?`${meta.width}&times;${meta.height}`:"wird gelesen";
+    const duration=meta?fmtTime(meta.duration):"wird gelesen";
+    const thumb=item.thumb?`<img class="thumb" src="${item.thumb}" alt="">`:'<div class="thumb empty">Preview</div>';
+    const statusClass=item.status==="ok"?"ok":item.status==="err"?"err":item.status==="run"?"run":"";
+    const status=item.statusText||`${fmtSize(after)}<br><span class="save">-${fmtSaving(saving)}</span>`;
+    return `<div class="opt-row ${item.id===optActiveId?"active":""}" data-id="${item.id}">
+      <input class="check opt-check" type="checkbox" ${item.selected?"checked":""} data-id="${item.id}">
+      ${thumb}
+      <div class="vfile"><strong title="${esc(item.file.name)}">${esc(item.file.name)}</strong><span>${ext(item.file.name).toUpperCase()} &middot; ${fmtDate(item.file.lastModified)}</span></div>
+      <div class="cell">${fmtSize(item.file.size)}</div>
+      <div class="cell">${duration}</div>
+      <div class="cell">${res}</div>
+      <div class="cell">${fmtDate(item.file.lastModified)}</div>
+      <div class="cell">MP4</div>
+      <select class="row-preset opt-row-preset" data-id="${item.id}">
+        ${Object.entries(OPT_PRESETS).map(([k,p])=>`<option value="${k}" ${item.preset===k?"selected":""}>${p.label}</option>`).join("")}
+      </select>
+      <div class="status ${statusClass}">${status}${item.status==="run"?'<div class="progress-line"><i style="width:55%"></i></div>':""}</div>
+    </div>`;
+  }).join("");
+  optList.querySelectorAll(".opt-row").forEach(row=>row.addEventListener("click",e=>{
+    if(e.target.closest("input,select,button"))return;
+    optActiveId=row.dataset.id;renderOptList();renderOptDetail();
+  }));
+  optList.querySelectorAll(".opt-check").forEach(ch=>ch.addEventListener("change",e=>{
+    const item=optItems.find(i=>i.id===e.target.dataset.id);
+    if(item)item.selected=e.target.checked;
+    updateKpis();renderOptDetail();
+  }));
+  optList.querySelectorAll(".opt-row-preset").forEach(sel=>sel.addEventListener("change",e=>{
+    const item=optItems.find(i=>i.id===e.target.dataset.id);
+    if(item){item.preset=e.target.value;item.result=null;item.status="";item.statusText="";}
+    renderOptList();renderOptDetail();
+  }));
+}
+function renderOptDetail(){
+  const item=optItems.find(i=>i.id===optActiveId)||optItems[0];
+  if(!item){
+    optDetail.innerHTML='<div class="detail-empty">W&auml;hle ein Video aus der Liste, um Vorschau, Preset und Einsparung zu sehen.</div>';
+    return;
+  }
+  optActiveId=item.id;
+  const after=item.result?item.result.output_size:estimatePresetBytes(item);
+  const saving=item.result?item.result.saved_bytes:Math.max(0,item.file.size-after);
+  const pct=item.file.size?Math.round(saving/item.file.size*100):0;
+  const meta=item.meta;
+  const target=optTargetRes(meta,item.preset);
+  const preview=item.url?`<video src="${item.url}" controls muted preload="metadata"></video>`:(item.thumb?`<img src="${item.thumb}" alt="">`:"Preview");
+  optDetail.innerHTML=`<div class="detail-preview">${preview}</div>
+    <h2>${esc(item.file.name)}</h2>
+    <div class="detail-grid">
+      <div class="detail-metric"><span>Vorher</span><strong>${fmtSize(item.file.size)}</strong></div>
+      <div class="detail-metric"><span>Nachher</span><strong>${fmtSize(after)}</strong></div>
+      <div class="detail-metric"><span>Einsparung</span><strong>${fmtSaving(saving)} (${pct}%)</strong></div>
+      <div class="detail-metric"><span>Ziel</span><strong>MP4 &middot; ${target.text}</strong></div>
+      <div class="detail-metric"><span>Dauer</span><strong>${meta?fmtTime(meta.duration):"wird gelesen"}</strong></div>
+      <div class="detail-metric"><span>Quelle</span><strong>${meta&&meta.width?`${meta.width}&times;${meta.height}`:"wird gelesen"}</strong></div>
+    </div>
+    <div class="preset-row detail-presets">
+      ${Object.entries(OPT_PRESETS).map(([k,p])=>`<button type="button" class="seg ${item.preset===k?"active":""}" data-preset="${k}">${p.label}</button>`).join("")}
+    </div>
+    <button type="button" class="tool-btn" id="compress-one">Dieses Video komprimieren</button>`;
+  optDetail.querySelectorAll(".detail-presets .seg").forEach(btn=>btn.addEventListener("click",()=>{
+    item.preset=btn.dataset.preset;item.result=null;item.status="";item.statusText="";
+    renderOptList();renderOptDetail();
+  }));
+  document.getElementById("compress-one").addEventListener("click",()=>compressItems([item]));
+}
+async function makeThumb(file){
+  return new Promise(resolve=>{
+    const url=URL.createObjectURL(file);
+    const video=document.createElement("video");
+    const finish=v=>{URL.revokeObjectURL(url);resolve(v)};
+    video.muted=true;video.playsInline=true;video.preload="metadata";
+    video.onloadedmetadata=()=>{
+      const seek=Math.min(1,Math.max(.1,(video.duration||1)/4));
+      video.currentTime=seek;
+    };
+    video.onseeked=()=>{
+      try{
+        const canvas=document.createElement("canvas");
+        canvas.width=240;canvas.height=135;
+        const ctx=canvas.getContext("2d");
+        ctx.fillStyle="#030306";ctx.fillRect(0,0,canvas.width,canvas.height);
+        const vw=video.videoWidth||16,vh=video.videoHeight||9;
+        const s=Math.max(canvas.width/vw,canvas.height/vh);
+        const dw=vw*s,dh=vh*s;
+        ctx.drawImage(video,(canvas.width-dw)/2,(canvas.height-dh)/2,dw,dh);
+        finish(canvas.toDataURL("image/jpeg",.76));
+      }catch(_){finish(null)}
+    };
+    video.onerror=()=>finish(null);
+    video.src=url;
+  });
+}
+async function addOptimizeFiles(files){
+  const incoming=Array.from(files||[]).filter(f=>f&&cat(f.name)==="video");
+  if(!incoming.length){toast("&#10007; Keine unterstuetzten Videos gefunden","err");return}
+  const seen=new Set(optItems.map(i=>i.sig));
+  const fresh=incoming.filter(f=>!seen.has(itemSignature(f)));
+  if(!fresh.length){toast("Videos sind bereits in der Liste","err");return}
+  const hasBig=fresh.some(f=>f.size>=BIG_LIMIT);
+  fresh.forEach(file=>{
+    const id=crypto.randomUUID?crypto.randomUUID():String(Date.now()+Math.random());
+    optItems.push({id,file,sig:itemSignature(file),url:URL.createObjectURL(file),meta:null,thumb:null,selected:hasBig?file.size>=BIG_LIMIT:true,preset:"medium",status:"",statusText:""});
+  });
+  optItems.sort((a,b)=>b.file.size-a.file.size);
+  if(!optActiveId)optActiveId=optItems[0].id;
+  renderOptList();renderOptDetail();
+  fresh.forEach(async file=>{
+    const item=optItems.find(i=>i.file===file);
+    if(!item)return;
+    const [meta,thumb]=await Promise.all([readVideoMeta(file),makeThumb(file)]);
+    item.meta=meta;item.thumb=thumb;
+    renderOptList();renderOptDetail();
+  });
+}
+function readEntries(reader){
+  return new Promise(resolve=>{
+    const out=[];
+    const step=()=>reader.readEntries(entries=>{
+      if(!entries.length){resolve(out);return}
+      out.push(...entries);step();
+    },()=>resolve(out));
+    step();
+  });
+}
+async function entryFiles(entry){
+  if(!entry)return [];
+  if(entry.isFile)return new Promise(resolve=>entry.file(file=>resolve([file]),()=>resolve([])));
+  if(entry.isDirectory){
+    const entries=await readEntries(entry.createReader());
+    const nested=await Promise.all(entries.map(entryFiles));
+    return nested.flat();
+  }
+  return [];
+}
+async function filesFromDrop(e){
+  const items=Array.from(e.dataTransfer.items||[]);
+  const entries=items.map(i=>i.webkitGetAsEntry?i.webkitGetAsEntry():null).filter(Boolean);
+  if(entries.length){
+    const nested=await Promise.all(entries.map(entryFiles));
+    return nested.flat();
+  }
+  return Array.from(e.dataTransfer.files||[]);
+}
+optDrop.addEventListener("click",e=>{if(!e.target.closest("#opt-files"))optFileInput.click()});
+document.getElementById("opt-files").addEventListener("click",e=>{e.stopPropagation();optFileInput.click()});
+document.getElementById("opt-folder").addEventListener("click",()=>optFolderInput.click());
+optFileInput.addEventListener("change",()=>addOptimizeFiles(optFileInput.files));
+optFolderInput.addEventListener("change",()=>addOptimizeFiles(optFolderInput.files));
+optDrop.addEventListener("dragover",e=>{e.preventDefault();optDrop.classList.add("over")});
+optDrop.addEventListener("dragleave",()=>optDrop.classList.remove("over"));
+optDrop.addEventListener("drop",async e=>{
+  e.preventDefault();optDrop.classList.remove("over");
+  addOptimizeFiles(await filesFromDrop(e));
+});
+document.getElementById("sort-by").addEventListener("change",e=>{optSort=e.target.value;renderOptList()});
+document.getElementById("select-big").addEventListener("click",()=>{
+  const big=optItems.filter(i=>i.file.size>=BIG_LIMIT);
+  optItems.forEach(i=>i.selected=big.length?i.file.size>=BIG_LIMIT:false);
+  if(!big.length)toast("Keine Videos ueber 100 MB gefunden","err");
+  renderOptList();renderOptDetail();
+});
+document.getElementById("select-all").addEventListener("click",()=>{optItems.forEach(i=>i.selected=true);renderOptList();renderOptDetail()});
+document.getElementById("select-none").addEventListener("click",()=>{optItems.forEach(i=>i.selected=false);renderOptList();renderOptDetail()});
+document.querySelectorAll("#global-presets .seg").forEach(btn=>btn.addEventListener("click",()=>{
+  document.querySelectorAll("#global-presets .seg").forEach(b=>b.classList.remove("active"));
+  btn.classList.add("active");
+  const targets=optItems.some(i=>i.selected)?optItems.filter(i=>i.selected):optItems;
+  targets.forEach(i=>{i.preset=btn.dataset.preset;i.result=null;i.status="";i.statusText=""});
+  renderOptList();renderOptDetail();
+}));
+document.getElementById("opt-open-output").addEventListener("click",async()=>{
+  const res=await fetch("/open-output-folder",{method:"POST"});
+  toast(res.ok?"Exportordner geoeffnet":"&#10007; Exportordner konnte nicht geoeffnet werden",res.ok?"ok":"err");
+});
+async function compressItems(items){
+  if(optBusy||!items.length)return;
+  optBusy=true;updateKpis();
+  const savedNames=[];
+  for(const item of items){
+    item.status="run";item.statusText="wird komprimiert";renderOptList();renderOptDetail();
+    const fd=new FormData();
+    fd.append("files",item.file);
+    fd.append("preset",item.preset);
+    try{
+      const res=await fetch("/compress-videos-save",{method:"POST",body:fd});
+      const data=await res.json();
+      if(!res.ok)throw new Error(data.error||res.statusText||"Fehler");
+      const result=data.files&&data.files[0];
+      item.result=result;item.status="ok";item.statusText=result?`gespeichert<br>${fmtSize(result.output_size)}`:"gespeichert";
+      if(result)savedNames.push(result.name);
+    }catch(e){
+      item.status="err";item.statusText=e.message;
+    }
+    renderOptList();renderOptDetail();
+  }
+  if(document.getElementById("make-zip").checked&&savedNames.length){
+    try{
+      const res=await fetch("/zip-export-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({files:savedNames})});
+      const data=await res.json();
+      if(!res.ok)throw new Error(data.error||res.statusText||"ZIP Fehler");
+      toast(`ZIP erstellt: ${esc(data.zip_file.name)}`,"ok");
+    }catch(e){toast("&#10007; "+e.message,"err")}
+  }else{
+    toast("Komprimierung abgeschlossen","ok");
+  }
+  optBusy=false;renderOptList();renderOptDetail();
+}
+compressSelectedBtn.addEventListener("click",()=>compressItems(optItems.filter(i=>i.selected)));
 function sourceCat(){
   return cFiles.length?cat(cFiles[0].name):"?";
 }
